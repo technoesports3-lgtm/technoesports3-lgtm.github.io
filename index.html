@@ -10984,8 +10984,9 @@
             }
 
             await fetchWalletBalance();
-            if (walletBalance < (t.entryFee || 0)) {
-                showToast('Insufficient Play Balance. Please add coins.', 'error');
+            const totalAvailableForSlot = Math.max(0, Number(walletBalance || 0)) + Math.max(0, Number(withdrawableBalance || 0));
+            if (totalAvailableForSlot < (t.entryFee || 0)) {
+                showToast('Insufficient Balance (Play + Winnings). Please add coins.', 'error');
                 return;
             }
 
@@ -11043,8 +11044,9 @@
             if (!playerUid || !/^\d+$/.test(playerUid)) return showToast('Please enter a valid numeric Free Fire UID.', 'error');
 
             await fetchWalletBalance();
-            if (walletBalance < (t.entryFee || 0)) {
-                showToast('Insufficient Play Balance. Please add coins.', 'error');
+            const totalAvailableForSlot = Math.max(0, Number(walletBalance || 0)) + Math.max(0, Number(withdrawableBalance || 0));
+            if (totalAvailableForSlot < (t.entryFee || 0)) {
+                showToast('Insufficient Balance (Play + Winnings). Please add coins.', 'error');
                 return;
             }
 
@@ -11163,22 +11165,34 @@
             }
         }
 
-        // ─── PAY TOURNAMENT ENTRY (STRICTLY FROM PLAY BALANCE ONLY — NEVER TOUCHES WITHDRAWABLE WINNINGS) ───
+        // ─── PAY TOURNAMENT ENTRY (PLAY BALANCE FIRST, THEN WITHDRAWABLE WINNINGS IF NEEDED) ───
         async function payTournamentEntry(tournamentId, amount) {
             const uid = getCurrentUserId();
             const entryFee = Math.max(0, Number(amount || 0));
-            if (Number(walletBalance || 0) < entryFee) {
+            const currentCombined = Math.max(0, Number(walletBalance || 0)) + Math.max(0, Number(withdrawableBalance || 0));
+            if (currentCombined < entryFee) {
                 await fetchWalletBalance();
             }
             const playBalBefore = Math.max(0, Number(walletBalance || 0));
             const winBalBefore = Math.max(0, Number(withdrawableBalance || 0));
+            const totalBefore = playBalBefore + winBalBefore;
 
-            if (playBalBefore < entryFee) {
-                throw new Error(`Insufficient Play Balance! Available: ${playBalBefore} Coins, Required: ${entryFee} Coins.`);
+            if (totalBefore < entryFee) {
+                throw new Error(`Insufficient Balance! Available: ${totalBefore} Coins (Play: ${playBalBefore}, Winnings: ${winBalBefore}), Required: ${entryFee} Coins.`);
             }
 
-            const expectedPlayAfter = Math.max(0, playBalBefore - entryFee);
-            let d = { success: true, newBalance: expectedPlayAfter };
+            const deductFromPlay = Math.min(playBalBefore, entryFee);
+            const deductFromWithdrawable = Math.max(0, entryFee - deductFromPlay);
+            const expectedPlayAfter = Math.max(0, playBalBefore - deductFromPlay);
+            const expectedWinAfter = Math.max(0, winBalBefore - deductFromWithdrawable);
+            const walletBucket = deductFromWithdrawable > 0
+                ? (deductFromPlay > 0 ? 'mixed' : 'withdrawable')
+                : 'play';
+            const txDesc = deductFromWithdrawable > 0
+                ? (deductFromPlay > 0 ? 'Tournament Entry Fee (Play + Winnings)' : 'Tournament Entry Fee (Winnings)')
+                : 'Tournament Entry Fee';
+
+            let d = { success: true, newBalance: expectedPlayAfter, newPlayBalance: expectedPlayAfter, newWithdrawableBalance: expectedWinAfter };
             try {
                 const r = await fetch(`${BACKEND_BASE_URL}/api/payment/pay-tournament`, {
                     method: 'POST',
@@ -11187,7 +11201,7 @@
                 });
                 const respData = await r.json().catch(() => ({}));
                 if (!r.ok) throw new Error(respData.message || 'Tournament payment failed.');
-                d = { success: true, newBalance: expectedPlayAfter, ...respData };
+                d = { success: true, newBalance: expectedPlayAfter, newPlayBalance: expectedPlayAfter, newWithdrawableBalance: expectedWinAfter, ...respData };
             } catch (apiPayErr) {
                 if (String(apiPayErr.message || '').toLowerCase().includes('insufficient') ||
                     String(apiPayErr.message || '').toLowerCase().includes('closed')) {
@@ -11195,39 +11209,54 @@
                 }
                 // Direct Firestore fallback if backend is unreachable or quota-throttled
                 await db.collection('users').doc(uid).update({
-                    walletBalance: expectedPlayAfter
+                    walletBalance: expectedPlayAfter,
+                    withdrawableBalance: expectedWinAfter
                 });
                 await db.collection('wallet_transactions').add({
                     userId: uid,
                     type: 'debit',
                     amount: entryFee,
-                    description: 'Tournament Entry Fee',
+                    description: txDesc,
                     tournamentId: tournamentId || null,
                     balanceBefore: playBalBefore,
                     balanceAfter: expectedPlayAfter,
-                    walletBucket: 'play',
+                    withdrawableBefore: winBalBefore,
+                    withdrawableAfter: expectedWinAfter,
+                    deductedFromPlay: deductFromPlay,
+                    deductedFromWithdrawable: deductFromWithdrawable,
+                    walletBucket: walletBucket,
                     isWithdrawable: false,
                     createdAt: new Date().toISOString(),
                     status: 'success'
                 }).catch(() => null);
-                d = { success: true, newBalance: expectedPlayAfter };
+                d = { success: true, newBalance: expectedPlayAfter, newPlayBalance: expectedPlayAfter, newWithdrawableBalance: expectedWinAfter };
             }
+
+            const finalPlayAfter = Number.isFinite(Number(d.newPlayBalance ?? d.newBalance))
+                ? Math.max(0, Number(d.newPlayBalance ?? d.newBalance))
+                : expectedPlayAfter;
+            const finalWinAfter = Number.isFinite(Number(d.newWithdrawableBalance))
+                ? Math.max(0, Number(d.newWithdrawableBalance))
+                : expectedWinAfter;
 
             prependLocalCachedTransaction(uid, {
                 userId: uid,
                 type: 'debit',
                 amount: entryFee,
-                description: 'Tournament Entry Fee',
+                description: txDesc,
                 tournamentId: tournamentId || null,
-                balanceAfter: expectedPlayAfter,
-                walletBucket: 'play',
+                balanceAfter: finalPlayAfter,
+                withdrawableAfter: finalWinAfter,
+                deductedFromPlay: deductFromPlay,
+                deductedFromWithdrawable: deductFromWithdrawable,
+                walletBucket: walletBucket,
                 isWithdrawable: false,
                 status: 'success',
                 createdAt: new Date().toISOString()
             });
 
-            walletBalance = expectedPlayAfter;
-            withdrawableBalance = winBalBefore;
+            walletBalance = finalPlayAfter;
+            withdrawableBalance = finalWinAfter;
             updateWalletUI();
             return d;
         }
